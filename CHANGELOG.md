@@ -1,5 +1,55 @@
 # X-AnyLabeling Changelog
 
+## `v4.3.4` (Nov 27, 2026)
+
+X-AnyLabeling 4.3.4 adds optional boundary reset for rotation boxes and improves OCR geometry, training dataset validation, and model export reliability.
+
+### 🚀 New Features
+
+- Optionally reset out-of-bounds rotation boxes after editing and auto-labeling. (#1502)
+
+### 🐛 Bug Fixes
+
+- Preserve tilted PPOCR detection boxes. (#1508)
+- Restore Ultralytics ONNX export and support the legacy end-to-end API.
+- Preserve custom training project directories and normalize default project paths. (#1507)
+- Accept list and text-file dataset splits, and report invalid custom datasets instead of falling back to annotation snapshots. (#1510)
+- Recover model export state after errors and completion races. (#1505)
+
+### 🌟 Contributors
+
+A total of 3 developers contributed to this release.
+
+Thank @CVHub520, @gezerui888 and @SajjadPSavoji
+
+## `v4.3.3` (Nov 15, 2026)
+
+X-AnyLabeling 4.3.3 adds Ctrl-drag box selection and configurable YOLO end-to-end export and inference, and improves canvas responsiveness and brush editing stability.
+
+### 🚀 New Features
+
+- Select multiple shapes with Ctrl-drag box selection. (#1496)
+- Configure end-to-end YOLO export and inference. (#1492)
+
+### 🐛 Bug Fixes
+
+- Prevent crashes after brush contour edits. (#1497)
+- Keep brush polygon mode usable after cancelling a shape. (#1500)
+- Import official DOTA labelTxt headers while preserving validation errors. (#1494)
+- Preserve the first class when importing a classes file with a UTF-8 BOM. (#1495)
+
+### 🛠️ Improvements
+
+- Reduce hover latency on dense polygons and preserve drawing highlights. (#1498)
+- Group consecutive keyboard shape adjustments into a single undo step. (#1496)
+- Update canvas selection and CUDA troubleshooting documentation.
+
+### 🌟 Contributors
+
+A total of 5 developers contributed to this release.
+
+Thank @CVHub520, @GPT-AGI, @PPZPPZ, @DavisH999 and @Qsianuo
+
 ## `v4.3.2` (Nov 9, 2026)
 
 X-AnyLabeling 4.3.2 adds review status filters for batch processing and exports, and improves attribute overlays.

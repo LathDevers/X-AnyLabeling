@@ -87,6 +87,7 @@ class Canvas(
     relation_delete_requested = QtCore.pyqtSignal()
     # Emitted when brush-edit mode is toggled on/off (keeps the UI in sync).
     brush_mode_changed = QtCore.pyqtSignal(bool)
+    brush_polygon_mode_changed = QtCore.pyqtSignal(bool)
     brush_history_changed = QtCore.pyqtSignal(bool)
     brush_keep_holes_changed = QtCore.pyqtSignal(bool)
 
@@ -127,6 +128,9 @@ class Canvas(
         self.auto_highlight_shape = kwargs.pop("auto_highlight_shape", False)
         self.attributes_config = kwargs.pop("attributes", {})
         self.rotation_config = kwargs.pop("rotation", {})
+        self.reset_out_of_bounds_rotation = self.rotation_config.get(
+            "reset_out_of_bounds", False
+        )
         self.mask_config = kwargs.pop("mask", {})
         self.brush_config = kwargs.pop("brush", {})
         self.magic_wand_config = kwargs.pop("magic_wand", {})
@@ -173,6 +177,10 @@ class Canvas(
         self._space_pan_prev_point = None
         self._space_pan_suppress_until_release = False
         self._pan_button = QtCore.Qt.MouseButton.LeftButton
+        self._selection_release_pending = False
+        self._selection_start = None
+        self._selection_rect = None
+        self._keyboard_edit_key = None
         self._vertex_erasing = False
         self._vertex_eraser_cursor_cache = None
         self.offsets = QtCore.QPointF(), QtCore.QPointF()
@@ -294,6 +302,7 @@ class Canvas(
 
         # Brush drawing mode for polygon
         self._brush_drawing = False
+        self._brush_polygon_mode = False
         self.brush_point_distance = self.brush_config.get(
             "point_distance", 25.0
         )
@@ -434,6 +443,8 @@ class Canvas(
         self._create_mode = value
         if changed:
             self.cancel_drawing()
+        # A click can repaint the preview before the next mouse move.
+        self.line.shape_type = "rectangle" if value == "cuboid" else value
 
     def cancel_drawing(self):
         """Discard the unfinished shape and its drawing preview."""
@@ -441,7 +452,7 @@ class Canvas(
             return
         self.current = None
         self.line.points = []
-        self._brush_drawing = False
+        self._brush_drawing = self._brush_polygon_mode
         self.set_hiding(False)
         self.drawing_polygon.emit(False)
         self.update()
@@ -463,6 +474,9 @@ class Canvas(
                 if self.h_shape and self.h_shape not in self.selected_shapes
                 else self.selected_shapes.copy()
             )
+            for shape in moving_shapes:
+                if shape in self.shapes and not shape.locked:
+                    self.reset_rotation_within_bounds(shape)
             for shape in moving_shapes:
                 if shape in self.shapes:
                     index = self.shapes.index(shape)
@@ -513,6 +527,12 @@ class Canvas(
             QtCore.QPointF(clipped_min_x, clipped_max_y),
         ]
         return True
+
+    def reset_rotation_within_bounds(self, shape):
+        if self.reset_out_of_bounds_rotation and self.pixmap is not None:
+            shape.reset_rotation_within_bounds(
+                self.pixmap.width(), self.pixmap.height()
+            )
 
     def clip_rotation_to_pixmap(self, shape):
         """Clip an axis-aligned rotation shape's bounding box to pixmap boundaries.
@@ -644,6 +664,7 @@ class Canvas(
         # This does _part_ of the job of restoring shapes.
         # The complete process is also done in app.py::undoShapeEdit
         # and app.py::load_shapes and our own Canvas::load_shapes function.
+        self._finish_keyboard_edit()
         if not self.is_shape_restorable:
             return
         self.shapes_backups.pop()  # latest
@@ -674,6 +695,8 @@ class Canvas(
 
     def focusOutEvent(self, _):
         """Window out of focus event"""
+        self._finish_keyboard_edit()
+        self._cancel_box_selection()
         self._relation_press_active = False
         if self._rotation_drag_shape is not None:
             self._finish_rotation_handle_drag()
@@ -705,7 +728,20 @@ class Canvas(
             if not self.is_visible(shape):
                 continue
 
-            rect = shape.bounding_rect()
+            path = shape.make_path() if shape.shape_type == "polygon" else None
+            rect = (
+                path.boundingRect()
+                if path is not None
+                else shape.bounding_rect()
+            )
+            if (
+                shape.shape_type == "polygon"
+                and not rect.isNull()
+                and not rect.adjusted(
+                    -epsilon, -epsilon, epsilon, epsilon
+                ).contains(point)
+            ):
+                continue
             area = max(0.0, rect.width()) * max(0.0, rect.height())
             vertex_distance = None
             if not shape.locked:
@@ -765,7 +801,11 @@ class Canvas(
                     front_path is not None and front_path.contains(point)
                 ) or self.cuboid_face_hit_test(shape, point) is not None
             else:
-                hit = len(shape.points) > 1 and shape.contains_point(point)
+                hit = len(shape.points) > 1 and (
+                    path.contains(point)
+                    if path is not None
+                    else shape.contains_point(point)
+                )
             if hit:
                 priority = (2, area, 0.0, -stack_index)
                 candidates.append((priority, shape))
@@ -963,6 +1003,16 @@ class Canvas(
         if not enabled:
             self._magic_wand_source = None
 
+    def set_brush_polygon_mode(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self._brush_polygon_mode = enabled
+        self._brush_drawing = enabled
+        self.brush_polygon_mode_changed.emit(enabled)
+
+    @property
+    def is_brush_polygon_mode(self) -> bool:
+        return self._brush_polygon_mode
+
     # ------------------------------------------------------------------ #
     # Brush edit mode
     #
@@ -1130,6 +1180,7 @@ class Canvas(
         """
         if shape is None or getattr(shape, "mask", None) is None:
             return False
+        self._clear_shape_vertex_hover(shape)
         if shape.mask.dtype != np.uint8:
             shape.mask = (shape.mask > 0).astype(np.uint8) * 255
         # RETR_CCOMP: top-level entries are outer boundaries, their children are holes.
@@ -1281,6 +1332,7 @@ class Canvas(
         original = self._brush_original_shape
         if shape is None or original is None:
             return
+        self._clear_shape_vertex_hover(shape)
         shape.shape_type = original.shape_type
         shape.points = [QtCore.QPointF(point) for point in original.points]
         shape.holes = [
@@ -1398,6 +1450,7 @@ class Canvas(
                 self.brush_mode_changed.emit(False)
                 return
             self.set_editing(True)
+            self._clear_shape_vertex_hover(self.selected_shapes[0])
             self.is_brush_mode = True
             self.brush_tool = (
                 tool if tool in ("brush", "rectangle", "polygon") else "brush"
@@ -2067,9 +2120,12 @@ class Canvas(
 
     def set_editing(self, value=True):
         """Set editing mode. Editing is set to False, user is drawing"""
+        self._finish_keyboard_edit()
+        self._cancel_box_selection()
         self.mode = self.EDIT if value else self.CREATE
         if value:
             self.cancel_drawing()
+            self.set_brush_polygon_mode(False)
         if not value:  # Create
             if self._rotation_drag_shape is not None:
                 self._finish_rotation_handle_drag()
@@ -2090,6 +2146,19 @@ class Canvas(
         self.prev_h_rotation_shape = self.h_rotation_shape
         self.h_shape = self.h_vertex = self.h_edge = self.h_cuboid_face = None
         self.h_rotation_shape = None
+
+    def _clear_shape_vertex_hover(self, shape: Shape) -> None:
+        """Discard vertex and edge references before replacing geometry.
+
+        Args:
+            shape: The shape whose vertex identities are no longer valid.
+        """
+        shape.highlight_clear()
+        if self.h_shape is shape:
+            self.h_vertex = self.h_edge = None
+            self.vertex_selected.emit(False)
+        if self.prev_h_shape is shape:
+            self.prev_h_vertex = self.prev_h_edge = None
 
     def selected_vertex(self):
         """Check if selected a vertex"""
@@ -2404,6 +2473,7 @@ class Canvas(
     def _store_rotated_shape(self, shape):
         if shape is None or shape not in self.shapes:
             return
+        self.reset_rotation_within_bounds(shape)
         index = self.shapes.index(shape)
         if (
             self.shapes_backups
@@ -2511,10 +2581,31 @@ class Canvas(
         self.pan_request.emit(delta)
         return True
 
+    def _cancel_box_selection(self):
+        self._selection_start = None
+        self._selection_rect = None
+        self.update()
+
+    def _update_box_selection(self, position):
+        distance = (position - self._selection_start).manhattanLength()
+        if (
+            self._selection_rect is not None
+            or distance >= QtWidgets.QApplication.startDragDistance()
+        ):
+            self._selection_rect = QtCore.QRectF(
+                self.transform_pos(self._selection_start),
+                self.transform_pos(position),
+            ).normalized()
+            self.update()
+
     # QT Overload
     def mouseMoveEvent(self, ev):  # noqa: C901
         """Update line with last point and current coordinates"""
         if self.is_loading:
+            return
+        if self._selection_start is not None:
+            self._update_box_selection(ev.position())
+            ev.accept()
             return
         if self._relation_press_active:
             ev.accept()
@@ -2571,7 +2662,7 @@ class Canvas(
             self.override_cursor(CURSOR_DRAW)
             if self._magic_wand_active and self._left_button_pressed(ev):
                 self._drag_magic_wand(ev.position())
-            self.repaint()
+            self.update()
             return
 
         if (
@@ -2584,13 +2675,13 @@ class Canvas(
             if QtCore.Qt.MouseButton.LeftButton & ev.buttons():
                 self._vertex_erasing = True
                 self.erase_selected_vertex_at(pos)
-                self.repaint()
+                self.update()
             ev.accept()
             return
 
         prev_hover_shape = self.h_shape
         self.prev_move_point = pos
-        self.repaint()
+        self.update()
 
         # Handle auto decode mode
         if (
@@ -2615,6 +2706,7 @@ class Canvas(
                 self.override_cursor(CURSOR_DRAW)
                 return
 
+            self.current.highlight_clear()
             if self.create_mode in ["rectangle", "rotation"]:
                 pos = self._constrain_rectangle_pos(pos, ev.modifiers())
             if self.create_mode in ["rectangle", "rotation", "cuboid"]:
@@ -2700,8 +2792,7 @@ class Canvas(
                 if point_dist * self.scale >= self.brush_point_distance:
                     self.current.add_point(pos)
                     self.line[0] = self.current[-1]
-            self.repaint()
-            self.current.highlight_clear()
+            self.update()
             return
 
         # Polygon copy moving.
@@ -2709,12 +2800,12 @@ class Canvas(
             if self.selected_shapes_copy and self.prev_point:
                 self.override_cursor(CURSOR_MOVE)
                 self.bounded_move_shapes(self.selected_shapes_copy, pos)
-                self.repaint()
+                self.update()
             elif self.selected_shapes:
                 self.selected_shapes_copy = [
                     s.copy() for s in self.selected_shapes
                 ]
-                self.repaint()
+                self.update()
             return
 
         if self._rotation_drag_shape is not None:
@@ -2729,7 +2820,7 @@ class Canvas(
                 self.is_move_editing = False
                 try:
                     self.bounded_move_vertex(pos)
-                    self.repaint()
+                    self.update()
                     self.moving_shape = True
                 except IndexError:
                     return
@@ -2760,7 +2851,7 @@ class Canvas(
                     self.h_shape, self.h_cuboid_face, offset
                 )
                 self.prev_point = pos
-                self.repaint()
+                self.update()
                 self.moving_shape = True
                 p1 = self.h_shape[0]
                 p2 = self.h_shape[2]
@@ -2776,7 +2867,7 @@ class Canvas(
                     return
                 self.override_cursor(CURSOR_MOVE)
                 self.bounded_move_shapes(self.selected_shapes, pos)
-                self.repaint()
+                self.update()
                 self.moving_shape = True
                 if self.selected_shapes[-1].shape_type == "rectangle":
                     p1 = self.selected_shapes[-1][0]
@@ -2811,7 +2902,7 @@ class Canvas(
                 self.h_cuboid_face = None
                 try:
                     self.bounded_move_vertex(pos)
-                    self.repaint()
+                    self.update()
                     self.moving_shape = True
                 except IndexError:
                     return
@@ -2841,7 +2932,7 @@ class Canvas(
                     self.h_shape, self.h_cuboid_face, offset
                 )
                 self.prev_point = pos
-                self.repaint()
+                self.update()
                 self.moving_shape = True
                 p1 = self.h_shape[0]
                 p2 = self.h_shape[2]
@@ -2966,7 +3057,7 @@ class Canvas(
             )
             index_edge = (
                 None
-                if shape.locked
+                if shape.locked or index is not None
                 else shape.nearest_edge(pos, self.epsilon / self.scale)
             )
             if index is not None:
@@ -3162,6 +3253,8 @@ class Canvas(
         """Mouse press event"""
         if self.is_loading:
             return
+        self._selection_release_pending = False
+        self._finish_keyboard_edit()
         self.interaction_started.emit()
         if (
             ev.button() == QtCore.Qt.MouseButton.LeftButton
@@ -3199,6 +3292,21 @@ class Canvas(
             ev.accept()
             return
         pos = self.transform_pos(ev.position())
+
+        if (
+            self.editing()
+            and not self.is_brush_mode
+            and not self.is_magic_wand_mode
+            and not self._space_pressed
+            and self._has_valid_pixmap()
+            and ev.button() == QtCore.Qt.MouseButton.LeftButton
+            and ev.modifiers() == QtCore.Qt.KeyboardModifier.ControlModifier
+        ):
+            self._selection_release_pending = True
+            self._selection_start = QtCore.QPointF(ev.position())
+            self._selection_rect = None
+            ev.accept()
+            return
 
         if (
             self.editing()
@@ -3469,6 +3577,44 @@ class Canvas(
             self._relation_press_active = False
             ev.accept()
             return
+        if (
+            self._selection_release_pending
+            and ev.button() == QtCore.Qt.MouseButton.LeftButton
+        ):
+            self._selection_release_pending = False
+            if self._selection_start is None:
+                ev.accept()
+                return
+            self._update_box_selection(ev.position())
+            if self._selection_rect is not None:
+                rect = self._selection_rect
+                selected = list(self.selected_shapes)
+                existing = set(selected)
+                for shape in self.shapes:
+                    bounds = shape.bounding_rect()
+                    if (
+                        shape not in existing
+                        and self.is_visible(shape)
+                        and shape.visible
+                        and not shape.locked
+                        and shape.points
+                        and rect.contains(bounds.topLeft())
+                        and rect.contains(bounds.bottomRight())
+                    ):
+                        selected.append(shape)
+                self.select_shapes(selected)
+            else:
+                self.select_shape_point(
+                    self.transform_pos(self._selection_start),
+                    multiple_selection_mode=True,
+                )
+                if self.h_shape_is_selected and not self.h_shape_is_hovered:
+                    self.selection_changed.emit(
+                        [x for x in self.selected_shapes if x != self.h_shape]
+                    )
+            self._cancel_box_selection()
+            ev.accept()
+            return
         right_click = False
         if (
             ev.button() == QtCore.Qt.MouseButton.RightButton
@@ -3559,6 +3705,8 @@ class Canvas(
         else:
             for i, shape in enumerate(self.selected_shapes_copy):
                 self.selected_shapes[i].points = shape.points
+        for shape in self.selected_shapes:
+            self.reset_rotation_within_bounds(shape)
         self.selected_shapes_copy = []
         self.repaint()
         self.store_shapes()
@@ -5726,6 +5874,16 @@ class Canvas(
         # Brush-size preview circle follows the cursor in brush mode.
         self._paint_brush_cursor(p)
 
+        if self._selection_rect is not None:
+            p.save()
+            pen = QtGui.QPen(QtGui.QColor(70, 140, 255))
+            pen.setCosmetic(True)
+            pen.setStyle(QtCore.Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.setBrush(QtGui.QColor(70, 140, 255, 40))
+            p.drawRect(self._selection_rect)
+            p.restore()
+
         p.end()
 
     def render_visualization(
@@ -5840,7 +5998,8 @@ class Canvas(
     def finalise(self):
         """Finish drawing for a shape"""
         assert self.current
-        self._brush_drawing = False
+        self.current.highlight_clear()
+        self._brush_drawing = self._brush_polygon_mode
         if (
             self.is_auto_labeling
             and self.auto_labeling_mode != AutoLabelingMode.NONE
@@ -5857,6 +6016,7 @@ class Canvas(
                 self.update()
                 return
         elif self.current.shape_type == "rotation":
+            self.reset_rotation_within_bounds(self.current)
             if not self.clip_rotation_to_pixmap(self.current):
                 self.current = None
                 self.set_hiding(False)
@@ -6304,6 +6464,13 @@ class Canvas(
             self.relation_delete_requested.emit()
             ev.accept()
             return
+        if (
+            key == QtCore.Qt.Key.Key_Escape
+            and self._selection_start is not None
+        ):
+            self._cancel_box_selection()
+            ev.accept()
+            return
         if key == QtCore.Qt.Key.Key_Escape and self._rotation_drag_shape:
             self._finish_rotation_handle_drag()
             ev.accept()
@@ -6353,7 +6520,7 @@ class Canvas(
                         self.update()
                     elif len(self.current.points) == 1:
                         self.current = None
-                        self._brush_drawing = False
+                        self._brush_drawing = self._brush_polygon_mode
                         self.drawing_polygon.emit(False)
                         self.update()
             elif key == QtCore.Qt.Key.Key_Return and self.can_close_shape():
@@ -6362,6 +6529,7 @@ class Canvas(
                 self.snapping = False
         elif self.editing():
             if key == QtCore.Qt.Key.Key_Escape:
+                self._finish_keyboard_edit()
                 self.deselect_shape()
                 return
             if (
@@ -6372,6 +6540,27 @@ class Canvas(
                 self._set_vertex_eraser_tooltip()
                 ev.accept()
                 return
+            if modifiers & (
+                QtCore.Qt.KeyboardModifier.ControlModifier
+                | QtCore.Qt.KeyboardModifier.AltModifier
+                | QtCore.Qt.KeyboardModifier.MetaModifier
+            ):
+                self._finish_keyboard_edit()
+                return
+            edit_keys = (
+                QtCore.Qt.Key.Key_Up,
+                QtCore.Qt.Key.Key_Down,
+                QtCore.Qt.Key.Key_Left,
+                QtCore.Qt.Key.Key_Right,
+                QtCore.Qt.Key.Key_Z,
+                QtCore.Qt.Key.Key_X,
+                QtCore.Qt.Key.Key_C,
+                QtCore.Qt.Key.Key_V,
+            )
+            if key in edit_keys:
+                if self._keyboard_edit_key != key:
+                    self._finish_keyboard_edit()
+                self._keyboard_edit_key = key
             move_speed = MOVE_SPEED
             if self._active_group_shapes():
                 move_speed = (
@@ -6438,33 +6627,46 @@ class Canvas(
                 self.update()
             if modifiers == QtCore.Qt.KeyboardModifier.NoModifier:
                 self.snapping = True
-        elif self.editing():
-            # NOTE: Temporary fix to avoid ValueError
-            # when the selected shape is not in the shapes list
-            if (
-                (self.moving_shape or self.rotating_shape)
-                and self.selected_shapes
-                and self.selected_shapes[0] in self.shapes
-            ):
-                index = self.shapes.index(self.selected_shapes[0])
-                if (
-                    self.shapes_backups
-                    and index < len(self.shapes_backups[-1])
-                    and self.shapes_backups[-1][index].points
-                    != self.shapes[index].points
-                ):
-                    self.store_shapes()
-                    if self.moving_shape:
-                        self.shape_moved.emit()
-                    if self.rotating_shape:
-                        self.shape_rotated.emit()
+        elif (
+            self.editing()
+            and not ev.isAutoRepeat()
+            and key == self._keyboard_edit_key
+        ):
+            self._finish_keyboard_edit()
 
+    def _finish_keyboard_edit(self):
+        if self._keyboard_edit_key is None:
+            return
+        self._keyboard_edit_key = None
+        # NOTE: Temporary fix to avoid ValueError
+        # when the selected shape is not in the shapes list
+        if (
+            (self.moving_shape or self.rotating_shape)
+            and self.selected_shapes
+            and self.selected_shapes[0] in self.shapes
+        ):
+            for shape in self.selected_shapes:
+                if not shape.locked:
+                    self.reset_rotation_within_bounds(shape)
+            selected = set(self.selected_shapes)
+            if self.shapes_backups and any(
+                index < len(self.shapes_backups[-1])
+                and self.shapes_backups[-1][index].points != shape.points
+                for index, shape in enumerate(self.shapes)
+                if shape in selected
+            ):
+                self.store_shapes()
                 if self.moving_shape:
-                    self.moving_shape = False
-                    self.update()
+                    self.shape_moved.emit()
                 if self.rotating_shape:
-                    self.rotating_shape = False
-                    self.update()
+                    self.shape_rotated.emit()
+
+            if self.moving_shape:
+                self.moving_shape = False
+                self.update()
+            if self.rotating_shape:
+                self.rotating_shape = False
+                self.update()
 
     def set_last_label(self, text, flags, group_id):
         """Set label and flags for last shape"""
@@ -6507,12 +6709,14 @@ class Canvas(
             self.line[0] = self.current[-1]
         else:
             self.current = None
-            self._brush_drawing = False
+            self._brush_drawing = self._brush_polygon_mode
             self.drawing_polygon.emit(False)
         self.update()
 
     def load_pixmap(self, pixmap, clear_shapes=True):
         """Load pixmap"""
+        self._finish_keyboard_edit()
+        self._cancel_box_selection()
         self.cancel_brush_mode()
         self._clear_magic_wand_preview()
         self._magic_wand_source = None
@@ -6524,6 +6728,8 @@ class Canvas(
 
     def load_shapes(self, shapes, replace=True):
         """Load shapes"""
+        self._finish_keyboard_edit()
+        self._cancel_box_selection()
         self.cancel_brush_mode()
         self._clear_magic_wand_preview()
         if replace:
@@ -6532,7 +6738,7 @@ class Canvas(
             self.shapes.extend(shapes)
         self.store_shapes()
         self.current = None
-        self._brush_drawing = False
+        self.set_brush_polygon_mode(False)
         self.h_shape = None
         self.h_vertex = None
         self.h_edge = None
@@ -6572,6 +6778,8 @@ class Canvas(
 
     def reset_state(self):
         """Clear shapes and pixmap"""
+        self._finish_keyboard_edit()
+        self._cancel_box_selection()
         if QtWidgets.QWidget.mouseGrabber() is self:
             self.releaseMouse()
         self._rotation_drag_shape = None
@@ -6593,6 +6801,7 @@ class Canvas(
         self.compare_pixmap = None
         self._selected_group_id = None
         self._hovered_group_id = None
+        self.set_brush_polygon_mode(False)
         self.update()
 
     def set_cross_line(self, show, width, color, opacity):

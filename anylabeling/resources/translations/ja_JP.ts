@@ -2539,6 +2539,16 @@ Original images backed up to:
       <source>Generate the model configuration and load it in X-AnyLabeling</source>
       <translation>モデル設定を生成し、X-AnyLabeling に読み込む</translation>
     </message>
+    <message>
+      <location filename="../../views/training/widgets/ultralytics_widgets/custom_dialogs.py" line="68" />
+      <source>end2end</source>
+      <translation>エンドツーエンド（end2end）</translation>
+    </message>
+    <message>
+      <location filename="../../views/training/widgets/ultralytics_widgets/custom_dialogs.py" line="79" />
+      <source>Enable NMS-free end-to-end output. Leave unchecked for standard output with external NMS.</source>
+      <translation>NMS 不要のエンドツーエンド出力を有効にします。オフの場合は通常の出力となり、モデルの外部で NMS を実行する必要があります。</translation>
+    </message>
   </context>
   <context>
     <name>ExportLabelsDialog</name>
@@ -7864,6 +7874,14 @@ The main application remains available.</source>
   </context>
   <context>
     <name>SettingsDialog</name>
+    <message>
+      <source>Reset Out-of-Bounds Rotation Boxes</source>
+      <translation>画像外の回転ボックスを画像内にリセット</translation>
+    </message>
+    <message>
+      <source>Reset rotation boxes outside the image to axis-aligned rotation boxes within the image.</source>
+      <translation>画像の境界を超えた回転ボックスを、画像内に収まる角度 0° の回転ボックスにリセットします。</translation>
+    </message>
     <message>
       <source>Number of images to skip when navigating.</source>
       <translation>移動時にスキップする画像の枚数。</translation>
